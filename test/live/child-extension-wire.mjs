@@ -13,9 +13,13 @@
  *   node test/live/child-extension-wire.mjs
  *
  * Env: PI_LIVE_EXT_PROVIDER, PI_LIVE_EXT_MODEL, PI_BRIDGE_EXTENSION, WORKFLOW_EXTENSION.
+ *
+ * `--no-session`: a live run in a throwaway repository must not leave a session
+ * behind, or every run turns that temp directory into a project in the session
+ * list (pi-chat shows them).
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +34,8 @@ const NL = String.fromCharCode(10);
 const SENTINEL = "CHILD-SAID-OK";
 
 const repo = mkdtempSync(join(tmpdir(), "pify-child-repo-"));
+// macOS reports /var/... where the bridge records /private/var/...: keep both.
+const repoPaths = new Set([repo, realpathSync(repo)]);
 
 // The child's answer comes back into the script, and the model echoes it, so
 // the sentinel in stdout is proof the child ran on the extension's model.
@@ -48,6 +54,7 @@ try {
     [
       "--provider", PROVIDER,
       "--model", MODEL,
+      "--no-session",
       "--no-extensions",
       "-e", WORKFLOW_EXTENSION,
       // The parent needs the provider extension too: the session model it runs
@@ -82,4 +89,30 @@ try {
   process.exitCode = failed === 0 ? 0 : 1;
 } finally {
   rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  removeBridgeSessions(repoPaths);
+}
+
+/**
+ * The bridge keeps its own per-cwd session files for resume. They do not make a
+ * project in the session list, but a throwaway repository should leave nothing
+ * behind: drop the ones that name this run's own directory. Anything unreadable
+ * is left alone — this is cleanup, not bookkeeping.
+ */
+function removeBridgeSessions(ownPaths) {
+  const dir = join(homedir(), ".pi", "agent", "claude-bridge", "sessions");
+  let entries = [];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    const path = join(dir, name);
+    try {
+      if (ownPaths.has(JSON.parse(readFileSync(path, "utf8")).cwd)) unlinkSync(path);
+    } catch {
+      // Unreadable or already gone.
+    }
+  }
 }
