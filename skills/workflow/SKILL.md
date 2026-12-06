@@ -16,9 +16,11 @@ tool runs a JavaScript orchestration script over child agents.
 - Intermediate results should stay in script variables instead of
   flooding this conversation's context.
 
-Use the smaller primitives when they fit: one task → agent_run
-(@pify/subagent); independent parallel items → swarm_run (@pify/swarm).
-Only orchestrate when the structure earns it.
+- One self-contained task: use `agent_run({prompt, agent?, label?, budget?, background?, isolation?})` from this extension. No script is needed.
+- Independent tasks: batch `agent_run` calls with existing batching; no swarm tool is needed.
+- Dependencies, branching, retries or synthesis: use `workflow`.
+- `agent_run` returns explicit `status`, `result`, `error`, usage and child details. Background calls return a `runId`; retrieve with `workflow_status({runId, wait?})`. Stop with `/workflows stop <runId>`.
+- Reviewer tool permissions are enforced read-only. Mutating children automatically use worktrees in both tools. See [execution and permissions](../../docs/agent-run.md).
 
 ## Script contract
 

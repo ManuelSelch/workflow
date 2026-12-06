@@ -29,6 +29,12 @@ return { findings: verified.filter(Boolean) };
 
 ## Tools
 
+### `agent_run`
+
+- Delegate one self-contained task to one child, without scripting: `agent_run({ prompt: "Review src/auth for security defects.", agent: "reviewer" })`.
+- Optional: `agent`, `label`, `budget`, `background`, `isolation`. See [single-agent execution](docs/agent-run.md) for results, cancellation and enforced permissions.
+- Use existing batching for independent calls; use `workflow` for dependencies, branching, retries or synthesis.
+
 ### `workflow`
 
 | Parameter | Type | Notes |
@@ -111,7 +117,8 @@ Five outcomes, so the result says which of them happened.
 
 ### A verdict names what it judged
 
-`agent()` without `isolation` runs in your checkout — and so does its gate. Inside `parallel()` that means a gate can pass over a tree another agent is still editing. The exit code is honest about the directory and misleading about the agent it gets attributed to.
+- Mutating children now automatically run in worktrees, including inside `workflow`; read-only children may run in your checkout. Explicit `isolation: "worktree"` also isolates read-only children.
+- A gate on a shared checkout can still observe changes by the parent or another process. Its recorded subject and shared-tree attribution describe what it actually judged.
 
 So a verdict is recorded with its subject, and a run that cannot attribute one says so:
 
@@ -122,7 +129,7 @@ Gates: 1 success, 1 no_attestation
   ✗ probe — no_attestation: gate expect is not a valid regular expression
 ```
 
-`isolation: "worktree"` is the fix rather than the warning: an isolated agent has its own checkout, nobody else can reach it, and its verdict is its own.
+- Worktree isolation gives each mutating child its own checkout and gate subject. It is not an OS sandbox; shell-capable children can still access paths outside it.
 
 Gates run asynchronously: pi is not frozen while a two-minute test suite runs, and a gate that overruns its deadline has its whole process tree killed rather than a parent shell alone.
 
@@ -201,7 +208,9 @@ It is a prefix, not a lookup table, and that is deliberate: a workflow's later p
 
 ## The Pify agent stack
 
-`agent_run` (one child) → `swarm_run` (independent parallel items) → `workflow` (scripted control flow). Use the smallest one that fits.
+- `agent_run`: one self-contained task for one child.
+- Existing batching: independent parallel `agent_run` calls, sharing the concurrency limit.
+- `workflow`: multiple agents with dependencies, branching, retries or synthesis. No swarm tool is required.
 
 ## License
 

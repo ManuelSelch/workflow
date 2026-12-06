@@ -59,6 +59,7 @@ export interface AgentCallState {
   status: AgentCallStatus;
   turns: number;
   tokens: number;
+  cost?: number;
   /** Identity of the call (prompt + options), for resume (v0.4). */
   key?: string;
   /** What the call returned, replayed on resume. */
@@ -122,6 +123,7 @@ export type RunStatus = "running" | "done" | "error" | "cancelled";
 
 export interface WorkflowRun {
   runId: string;
+  kind?: "agent";
   /** Run this one resumed from, when it did (v0.4). */
   resumedFrom?: string;
   /** Token ceiling the run started with, when it had one (v0.13). */

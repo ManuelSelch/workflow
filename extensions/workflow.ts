@@ -1,8 +1,8 @@
 /**
  * @pify/workflow — deterministic multi-step agent orchestration for pi.
  *
- * The top of the Pify agent stack (subagent → swarm → workflow): the model
- * submits a JavaScript orchestration script to the `workflow` tool — with
+ * `agent_run` delegates one task through the same engine; `workflow`
+ * submits a JavaScript orchestration script — with
  * agent()/parallel()/pipeline()/phase()/log()/args globals — and the script
  * fans work out across child agents from the shared .pi/agents catalog,
  * keeping intermediate results in script variables instead of chat context.
@@ -23,6 +23,7 @@ import {
   type AgentSession,
   type ExtensionAPI,
   type ExtensionContext,
+  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -30,6 +31,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 
+import { childPermissions, childPermissionOptions } from "../src/child-permissions.ts";
 import { BUILTIN_AGENTS } from "../src/builtin.ts";
 import { admitChild } from "../src/admit.ts";
 import { waitUntil } from "../src/wait.ts";
@@ -119,9 +121,27 @@ async function applyGate(
 
 type UiContext = ExtensionContext;
 
+/** The simple entry point reports child failures as data, not a workflow's null. */
+function agentResult(run: WorkflowRun) {
+  const details = {
+    runId: run.runId,
+    status: run.status,
+    result: run.result,
+    error: run.error,
+    usage: {
+      tokens: run.agents.reduce((total, call) => total + call.tokens, 0),
+      cost: run.agents.reduce((total, call) => total + (call.cost ?? 0), 0),
+    },
+    children: run.agents,
+    collectWith: "workflow_status",
+  };
+  return { content: [{ type: "text" as const, text: JSON.stringify(details) }], details };
+}
+
 export default function workflow(pi: ExtensionAPI) {
   let defs = new Map<string, AgentDef>();
   const runs = new Map<string, WorkflowRun>();
+  const progress = new Map<string, NonNullable<Parameters<ToolDefinition["execute"]>[3]>>();
   let activeRun: WorkflowRun | null = null;
   let runCounter = 0;
   let lastUiCtx: UiContext | null = null;
@@ -265,6 +285,15 @@ export default function workflow(pi: ExtensionAPI) {
   }
 
   function renderWidget(ctx: UiContext | null = lastUiCtx): void {
+    for (const [runId, update] of progress) {
+      const run = runs.get(runId);
+      if (!run) continue;
+      try {
+        update({ content: [{ type: "text", text: formatStatus(run) }], details: { runId, status: run.status, agents: run.agents } });
+      } catch {
+        // A stopped tool call no longer consumes updates.
+      }
+    }
     if (!ctx || !ctx.hasUI) return;
     lastUiCtx = ctx;
     const run = activeRun;
@@ -478,8 +507,9 @@ export default function workflow(pi: ExtensionAPI) {
       if (!resolved.ok) throw new Error(resolved.reason);
       model = resolved.model;
 
-      // v0.2: worktree isolation for mutating steps.
-      if (opts?.isolation === "worktree") {
+      const permissions = childPermissions(def);
+      // Mutating children never share the parent's checkout, in either entry point.
+      if (permissions.isolate || opts?.isolation === "worktree") {
         isolation = createIsolationWorktree(ctx.cwd, `${run.runId}-${call.label}`);
       }
       const workDir = isolation?.path ?? ctx.cwd;
@@ -499,25 +529,28 @@ export default function workflow(pi: ExtensionAPI) {
       // The child loads the extensions the parent has (src/child-resources.ts):
       // an extension-registered provider or auth is what the parent's models
       // need, and a child cut off from it answers "No API key found".
-      const loader = new DefaultResourceLoader(childLoaderOptions({
-        cwd: workDir,
-        agentDir: getAgentDir(),
-        systemPrompt: promptOptions.customPrompt,
-        appendSystemPrompt: [
-          ...(promptOptions.appendSystemPrompt ? [promptOptions.appendSystemPrompt] : []),
-          def.systemPrompt,
-          "You are one step of a scripted workflow. Your final assistant message IS the value returned to the script — return raw data/report, no pleasantries, no questions.",
-          ...(opts?.schema ? [schemaInstruction(opts.schema)] : []),
-          // Isolated: say which tree is writable (tools take absolute paths).
-          ...(isolation ? [isolationPromptNote(isolation.path, repoToplevel(ctx.cwd))] : []),
-        ],
-      }));
+      const loader = new DefaultResourceLoader({
+        ...childLoaderOptions({
+          cwd: workDir,
+          agentDir: getAgentDir(),
+          systemPrompt: promptOptions.customPrompt,
+          appendSystemPrompt: [
+            ...(promptOptions.appendSystemPrompt ? [promptOptions.appendSystemPrompt] : []),
+            def.systemPrompt,
+            "You are a delegated child agent. Your final assistant message IS the returned value — return raw data/report, no pleasantries, no questions.",
+            ...(opts?.schema ? [schemaInstruction(opts.schema)] : []),
+            // Isolated: say which tree is writable (tools take absolute paths).
+            ...(isolation ? [isolationPromptNote(isolation.path, repoToplevel(ctx.cwd))] : []),
+          ],
+        }),
+        ...childPermissionOptions(permissions),
+      });
       await loader.reload();
       const created = await createAgentSession({
         sessionManager: SessionManager.inMemory(workDir),
         model,
         thinkingLevel: (def.thinking ?? pi.getThinkingLevel()) as never,
-        tools: def.tools,
+        tools: permissions.tools,
         resourceLoader: loader,
       });
       session = created.session;
@@ -539,6 +572,7 @@ export default function workflow(pi: ExtensionAPI) {
         notify(ctx, `workflow ${run.runId}: ${message}`, "warning");
       });
 
+      session.setActiveToolsByName(permissions.tools);
       unsubscribe = session.subscribe((event) => {
         if (event.type === "message_end" && (event as { message?: { role?: string } }).message?.role === "assistant") {
           call.turns++;
@@ -551,7 +585,10 @@ export default function workflow(pi: ExtensionAPI) {
           ).message?.usage;
           // input + output + cacheWrite: totalTokens would count the cached
           // prefix once per turn and trip the run budget early (src/tokens.ts).
-          if (usage) call.tokens += childTokens(usage);
+          if (usage) {
+            call.tokens += childTokens(usage);
+            call.cost = (call.cost ?? 0) + (usage.cost?.total ?? 0);
+          }
           // A child's spend never reaches the parent's branch; tell the
           // suite-wide tally so @pify/usage can show it beside the session cost.
           if (usage) addChildSpend("workflow", { cost: usage.cost?.total, tokens: childTokens(usage) });
@@ -791,7 +828,13 @@ export default function workflow(pi: ExtensionAPI) {
       // A cancelled run keeps its verdict: the script may have run to the end
       // of its own code after the children were stopped, and calling that
       // "done" would report a result nobody produced.
-      if (run.status !== "cancelled") run.status = "done";
+      if (run.status !== "cancelled") {
+        const child = run.agents[0];
+        if (run.kind === "agent" && child?.status !== "done") {
+          run.status = "error";
+          run.error = child?.error ?? `Child ${child?.status ?? "did not start"}`;
+        } else run.status = "done";
+      }
     } catch (err) {
       // A script timeout is not just an error to record: the vm keeps running
       // after the deadline (ordinary JS, uninterruptible mid-statement) and
@@ -824,6 +867,7 @@ export default function workflow(pi: ExtensionAPI) {
       run.finishedAt = Date.now();
       pi.appendEntry(RUN_ENTRY, run);
       renderWidget();
+      progress.delete(run.runId);
     }
   }
 
@@ -839,7 +883,7 @@ export default function workflow(pi: ExtensionAPI) {
 
   // ── Tools ────────────────────────────────────────────────────────────
 
-  pi.registerTool({
+  const workflowTool: ToolDefinition = {
     name: "workflow",
     label: "Run workflow",
     promptSnippet: "Run a script that fans work across child agents and returns one answer",
@@ -857,7 +901,7 @@ export default function workflow(pi: ExtensionAPI) {
       "all (command will not spawn, expect/failure is not a valid regex) is no_attestation, not " +
       "failure — fix the gate, not the code. Gate verdicts are reported with the run; a gate that " +
       "judged a directory another agent was still editing says so, and isolation=worktree is the fix; " +
-      "isolation=worktree runs the child in its own git worktree for mutating steps; " +
+      "mutating children automatically use a git worktree; isolation=worktree also isolates read-only steps; " +
       "schema=<JSON Schema> makes the child answer with data — agent() then resolves the validated object " +
       "(one retry on mismatch, null if it still fails), so scripts never parse prose. " +
       "resumeFromRunId replays a prior run's agent results for as long as the calls match, then runs live — " +
@@ -894,14 +938,16 @@ export default function workflow(pi: ExtensionAPI) {
         budget?: string | number;
         background?: boolean;
         resumeFromRunId?: string;
+        single?: boolean;
       },
       signal,
       _onUpdate,
       ctx,
     ) {
       const uiCtx = ctx as UiContext;
-      if (activeRun?.status === "running") {
-        throw new Error(`Workflow ${activeRun.runId} is still running — its result is delivered when it finishes; workflow_status shows progress.`);
+      const running = [...runs.values()].find((run) => run.status === "running");
+      if (!params.single && running) {
+        throw new Error(`Run ${running.runId} is still running — its result is delivered when it finishes; workflow_status shows progress.`);
       }
 
       let script = params.script ?? "";
@@ -934,6 +980,7 @@ export default function workflow(pi: ExtensionAPI) {
       runCounter++;
       const run: WorkflowRun = {
         runId: `w${runCounter}`,
+        ...(params.single ? { kind: "agent" as const } : {}),
         ...(resumeId ? { resumedFrom: resumeId } : {}),
         ...(budget !== null ? { budget } : {}),
         background: params.background === true,
@@ -949,6 +996,7 @@ export default function workflow(pi: ExtensionAPI) {
       };
       runs.set(run.runId, run);
       activeRun = run;
+      if (_onUpdate && !run.background) progress.set(run.runId, _onUpdate);
       renderWidget(uiCtx);
 
       // Esc has to reach the children, not just this record. A foreground run
@@ -975,7 +1023,8 @@ export default function workflow(pi: ExtensionAPI) {
             pi.sendMessage(
               {
                 customType: DELIVERY_TYPE,
-                content: deliveryMessage(run.runId, "workflow", formatResult(run)),
+                content: deliveryMessage(run.runId, run.kind === "agent" ? "agent_run" : "workflow",
+                  run.kind === "agent" ? agentResult(run).content[0]!.text : formatResult(run)),
                 display: true,
                 details: { runId: run.runId, status: run.status, agents: run.agents.length },
               },
@@ -1020,14 +1069,54 @@ ${resumeSummary(cursor.reused, cacheSize)}` : "";
         },
       };
     },
+  };
+  pi.registerTool(workflowTool);
+
+  pi.registerTool({
+    name: "agent_run",
+    label: "Run agent",
+    executionMode: "parallel",
+    promptSnippet: "Delegate one self-contained task to one child",
+    description:
+      "One self-contained task for one child, using the workflow execution engine. " +
+      "Use workflow for dependencies, branching, retries or synthesis; batch independent agent_run calls with existing batching. " +
+      "Reviewer tools are enforced read-only; mutating children automatically use a worktree. " +
+      "Background runs return a runId; retrieve progress and results with workflow_status({runId, wait?}). " +
+      "Cancellation: Esc stops foreground calls; /workflows stop <runId> stops background calls. " +
+      "Returns JSON with explicit status, result, error, usage and child details, never a bare null.",
+    parameters: Type.Object({
+      prompt: Type.String({ minLength: 1, description: "Self-contained task; children do not see the parent conversation" }),
+      agent: Type.Optional(Type.String({ description: "reviewer, scout (default), worker or a custom agent type" })),
+      label: Type.Optional(Type.String()),
+      budget: Type.Optional(Type.Union([Type.String(), Type.Number()])),
+      background: Type.Optional(Type.Boolean()),
+      isolation: Type.Optional(Type.Literal("worktree")),
+    }),
+    async execute(id, params, signal, onUpdate, ctx) {
+      if (!params.prompt.trim()) throw new Error("agent_run requires a non-empty prompt.");
+      const name = (params.agent ?? FALLBACK_AGENT).toLowerCase();
+      if (!defs.has(name)) throw new Error(`Unknown agent type "${name}".`);
+      const delegated = await workflowTool.execute(id, {
+        single: true,
+        script: "return await agent(args.prompt, args.options);",
+        args: {
+          prompt: params.prompt,
+          options: { agent: name, label: params.label, isolation: params.isolation },
+        },
+        budget: params.budget,
+        background: params.background,
+      }, signal, onUpdate, ctx);
+      const run = runs.get((delegated.details as { runId: string }).runId)!;
+      return agentResult(run);
+    },
   });
 
   pi.registerTool({
     name: "workflow_status",
     label: "Workflow status",
-    promptSnippet: "Progress of a running workflow",
+    promptSnippet: "Progress and results of an agent_run or workflow run",
     description:
-      "Progress of a workflow run (default: the latest). Returns the result when finished. " +
+      "Progress of an agent_run or workflow run (default: the latest). Returns the result when finished. " +
       "wait=<seconds> (0–120) holds this call open until the run finishes or the time is up, " +
       "instead of answering 'still running' at once — useful in a headless session, where nothing is delivered later.",
     parameters: Type.Object({
@@ -1070,6 +1159,7 @@ ${pending.text}${waitHint}` }],
           details: pending.details as never,
         };
       }
+      if (run.kind === "agent") return agentResult(run);
       return { content: [{ type: "text", text: formatResult(run) }], details: { runId: run.runId, status: run.status } };
     },
   });
