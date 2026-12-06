@@ -1,0 +1,15 @@
+prepare:
+  command: [bun, install, --frozen-lockfile]
+  cwd: .
+  timeoutSeconds: 300
+suites:
+  test:
+    command: [bun, test]
+    cwd: .
+    timeoutSeconds: 900
+    auto: manual
+  typecheck:
+    command: [bunx, tsc, --noEmit]
+    cwd: .
+    timeoutSeconds: 900
+    auto: manual
