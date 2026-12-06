@@ -49,6 +49,7 @@ import {
   settleWorktree,
   type Isolation, isolationPromptNote, repoToplevel } from "../src/isolate.ts";
 import { parseAgentFile } from "../src/frontmatter.ts";
+import { bindChildExtensions, childLoaderOptions } from "../src/child-resources.ts";
 import { buildWidgetLines, formatResult, formatStatus } from "../src/report.ts";
 import {
   runScript,
@@ -495,12 +496,12 @@ export default function workflow(pi: ExtensionAPI) {
       // `appendSystemPrompt` until it loads. Without it the child ran with no
       // instructions at all — the call succeeds, the model answers, and it
       // answers as a generic assistant with nothing to say it went wrong.
-      const loader = new DefaultResourceLoader({
+      // The child loads the extensions the parent has (src/child-resources.ts):
+      // an extension-registered provider or auth is what the parent's models
+      // need, and a child cut off from it answers "No API key found".
+      const loader = new DefaultResourceLoader(childLoaderOptions({
         cwd: workDir,
         agentDir: getAgentDir(),
-        noExtensions: true,
-        noPromptTemplates: true,
-        noThemes: true,
         systemPrompt: promptOptions.customPrompt,
         appendSystemPrompt: [
           ...(promptOptions.appendSystemPrompt ? [promptOptions.appendSystemPrompt] : []),
@@ -510,7 +511,7 @@ export default function workflow(pi: ExtensionAPI) {
           // Isolated: say which tree is writable (tools take absolute paths).
           ...(isolation ? [isolationPromptNote(isolation.path, repoToplevel(ctx.cwd))] : []),
         ],
-      });
+      }));
       await loader.reload();
       const created = await createAgentSession({
         sessionManager: SessionManager.inMemory(workDir),
@@ -521,6 +522,17 @@ export default function workflow(pi: ExtensionAPI) {
       });
       session = created.session;
       releaseLive = live.register(run.runId, session);
+
+      // Loading the parent's extensions is half of it: an extension that defers
+      // its provider to session_start (pi-claude-bridge) or reads the model
+      // registry (pi-rotator) needs the event, or the child runs on a model
+      // whose provider never arrived. An extension error is a warning on the
+      // run, not a dead call — the child is still worth prompting.
+      await bindChildExtensions(session, (error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        run.logs.push(`${call.label}: extension error while binding child session: ${message}`);
+        notify(ctx, `workflow ${run.runId} ${call.label}: extension error while binding child session: ${message}`, "warning");
+      });
 
       unsubscribe = session.subscribe((event) => {
         if (event.type === "message_end" && (event as { message?: { role?: string } }).message?.role === "assistant") {

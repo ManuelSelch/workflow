@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- children load the parent's extensions and bind them, so a provider an extension registers while loading or on session_start reaches a child agent
+
 ## [0.18.0] - 2026-10-14
 
 - verify() is fail-closed, and the claim is fenced as untrusted
