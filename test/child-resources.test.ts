@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentSession, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
-import { bindChildExtensions, childLoaderOptions } from "../src/child-resources.ts";
+import { bindChildExtensions, childLoaderOptions, extensionErrorText } from "../src/child-resources.ts";
 
 /**
  * A scratch agent directory whose extension registers a provider and a tool —
@@ -86,6 +86,29 @@ test("binding the child's extensions lets a session_start registration land", as
     rmSync(agentDir, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+test("an extension error reads as the extension, the event and the reason", () => {
+  // The shape SessionSession emits: pi's ExtensionError, which String() turned
+  // into "[object Object]" in every warning a fan-out produced.
+  const error = {
+    extensionPath: "/agent/extensions/context-badge/index.ts",
+    event: "session_start",
+    error: "Theme not initialized. Call initTheme() first.",
+    stack: "Error: Theme not initialized. Call initTheme() first.",
+  };
+
+  assert.equal(
+    extensionErrorText(error),
+    "/agent/extensions/context-badge/index.ts (session_start): Theme not initialized. Call initTheme() first.",
+  );
+});
+
+test("a plain Error, a bare string and an object with only a message still read as themselves", () => {
+  assert.equal(extensionErrorText(new Error("boom")), "boom");
+  assert.equal(extensionErrorText("boom"), "boom");
+  assert.equal(extensionErrorText({ message: "boom" }), "boom");
+  assert.equal(extensionErrorText({}), "{}", "an unreadable object is shown as it is, not as [object Object]");
 });
 
 test("a child skips parent prompt templates and themes but keeps its own instructions", () => {

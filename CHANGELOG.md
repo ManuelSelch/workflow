@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- children load the parent's extensions and bind them, so a provider an extension registers while loading or on session_start reaches a child agent
+- children load the parent's extensions and bind them, so a provider an extension registers while loading or on session_start reaches a child agent; a failed `session_start` is reported once per run with the extension and the reason instead of `[object Object]` per agent
 
 ## [0.18.0] - 2026-10-14
 

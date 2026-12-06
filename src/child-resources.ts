@@ -49,6 +49,32 @@ export interface BindableSession {
  * Emitting the event is the whole point; a failure to bind is reported, not
  * fatal to the call, because a child without its extensions is still a child.
  */
+/**
+ * One readable line for whatever a failed extension hands over.
+ *
+ * pi reports a `session_start` failure as its `ExtensionError` — an object with
+ * `extensionPath`, `event`, `error` and `stack`. It is not an `Error`, so
+ * `String(error)` printed "[object Object]" for every warning a fan-out raised,
+ * naming neither the extension nor the reason. Pure.
+ */
+export function extensionErrorText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  if (error && typeof error === "object") {
+    const fields = error as Record<string, unknown>;
+    const reason = typeof fields.error === "string" ? fields.error : typeof fields.message === "string" ? fields.message : null;
+    if (typeof fields.extensionPath === "string")
+      return `${fields.extensionPath}${typeof fields.event === "string" ? ` (${fields.event})` : ""}: ${reason ?? "failed"}`;
+    if (reason) return reason;
+    try {
+      return JSON.stringify(error) ?? String(error);
+    } catch {
+      return String(error);
+    }
+  }
+  return String(error);
+}
+
 export async function bindChildExtensions(session: BindableSession, onError?: (error: unknown) => void): Promise<void> {
   try {
     await session.bindExtensions({ mode: "print", onError });

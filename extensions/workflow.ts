@@ -49,7 +49,7 @@ import {
   settleWorktree,
   type Isolation, isolationPromptNote, repoToplevel } from "../src/isolate.ts";
 import { parseAgentFile } from "../src/frontmatter.ts";
-import { bindChildExtensions, childLoaderOptions } from "../src/child-resources.ts";
+import { bindChildExtensions, childLoaderOptions, extensionErrorText } from "../src/child-resources.ts";
 import { buildWidgetLines, formatResult, formatStatus } from "../src/report.ts";
 import {
   runScript,
@@ -528,10 +528,15 @@ export default function workflow(pi: ExtensionAPI) {
       // registry (pi-rotator) needs the event, or the child runs on a model
       // whose provider never arrived. An extension error is a warning on the
       // run, not a dead call — the child is still worth prompting.
+      //
+      // Every child fails the same extension the same way (a TUI-only extension
+      // touching the theme fails in all of them), so the note names the
+      // extension and the event once per run rather than once per agent.
       await bindChildExtensions(session, (error) => {
-        const message = error instanceof Error ? error.message : String(error);
-        run.logs.push(`${call.label}: extension error while binding child session: ${message}`);
-        notify(ctx, `workflow ${run.runId} ${call.label}: extension error while binding child session: ${message}`, "warning");
+        const message = `an extension did not start in a child session — ${extensionErrorText(error)}`;
+        if (run.logs.includes(message)) return;
+        run.logs.push(message);
+        notify(ctx, `workflow ${run.runId}: ${message}`, "warning");
       });
 
       unsubscribe = session.subscribe((event) => {
