@@ -53,7 +53,9 @@ test("a delivered result explains why it arrived unasked", () => {
   assert.ok(!message.includes("  Found"), "the body is trimmed, not pasted with its whitespace");
   // Arriving mid-task, it has to say what it is and what to do with it.
   assert.match(message, /you started in the background/);
-  assert.match(message, /already moved on/);
+  assert.match(message, /Do not repeat information already integrated/);
+  assert.match(message, /Respond only if this introduces a new finding or blocker/);
+  assert.doesNotMatch(message, /say what it changes|changes nothing/);
 });
 
 test("the delivery type is stable, since renderers and tests key on it", () => {

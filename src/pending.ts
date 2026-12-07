@@ -125,7 +125,7 @@ export function deliveryMessage(id: string, label: string, body: string): string
     `This is ${id}, which you started in the background; it has just finished and this is its report.` +
       // The formatters already frame their own text; do not say it twice.
       (trimmed.includes(UNTRUSTED_REPORT_NOTE) ? "" : ` ${UNTRUSTED_REPORT_NOTE}`),
-    "Fold it into what you are doing. If you had already moved on, say what it changes — or that it changes nothing.",
+    "Fold it into what you are doing. Do not repeat information already integrated. Respond only if this introduces a new finding or blocker.",
   ].join("\n");
 }
 

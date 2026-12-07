@@ -14,10 +14,18 @@ async function harness(model: ExtensionContext["model"] = undefined) {
   const entries: unknown[] = [];
   const deliveries: unknown[] = [];
   const updates: unknown[] = [];
+  let idle = false;
+  const ui = {
+    notify: () => {},
+    setWidget: () => {},
+    confirm: async () => false,
+    select: async () => undefined,
+  };
   const ctx = {
-    cwd, hasUI: false, model: model ?? null,
+    cwd, hasUI: false, model: model ?? null, ui,
     sessionManager: { getBranch: () => entries },
     isProjectTrusted: () => false,
+    isIdle: () => idle,
   } as unknown as ExtensionContext;
   workflow({
     registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
@@ -30,6 +38,28 @@ async function harness(model: ExtensionContext["model"] = undefined) {
   await handlers.get("session_start")!({}, ctx);
   return {
     cwd, entries, deliveries, updates,
+    setIdle: (value: boolean) => { idle = value; },
+    setUi: (value: boolean) => { (ctx as { hasUI: boolean }).hasUI = value; },
+    finishBackground: async (runId: string) => {
+      const finished = () => entries.some((entry) => {
+        const record = entry as { data?: { runId: string; status: string } };
+        return record.data?.runId === runId && record.data.status !== "running";
+      });
+      const deadline = Date.now() + 2000;
+      while (!finished() && Date.now() < deadline)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.ok(finished(), `Background run ${runId} did not finish`);
+      // Let the completion callback run too, not only the journal append.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    },
+    boundary: async (name: "turn_end" | "agent_before_settle", priorEntries: unknown[] = [], outcome = "completed") => {
+      const result = await handlers.get(name)?.({ entries: priorEntries, context: { canContinue: true }, outcome }, ctx);
+      for (const entry of result?.entries ?? []) {
+        if (entry.type === "custom_message" && entry.customType === "pify-background-result")
+          deliveries.push(entry);
+      }
+      return result;
+    },
     call: (name: string, params: Record<string, unknown>, signal?: AbortSignal) =>
       tools.get(name)!.execute("test", params, signal, (update) => updates.push(update.details), ctx),
     reload: () => handlers.get("session_start")!({}, ctx),
@@ -63,6 +93,7 @@ test("agent_run uses the shared engine and exposes child failure rather than a s
 
 test("background agent_run returns an ID whose terminal result can be collected", async () => {
   const app = await harness();
+  app.setUi(true);
   try {
     const started = await app.call("agent_run", { prompt: "Inspect files", background: true });
     const { runId } = started.details as { runId: string };
@@ -71,7 +102,110 @@ test("background agent_run returns an ID whose terminal result can be collected"
     const result = await app.call("workflow_status", { runId, wait: 2 });
     assert.equal((result.details as { status: string }).status, "error");
     assert.match((result.content[0] as { text: string }).text, /No model available/);
+    await app.finishBackground(runId);
+    await app.boundary("turn_end");
+    assert.equal(app.deliveries.length, 0, "collecting the terminal result consumes automatic delivery");
+  } finally { await app.shutdown(); }
+});
+
+for (const tool of ["agent_run", "workflow"]) {
+  const request = tool === "agent_run" ? { prompt: "Inspect files" } : { script: "return 42" };
+
+  test(`${tool}: completed results collected before delivery never trigger a redundant turn`, async () => {
+    const app = await harness();
+    app.setUi(true);
+    try {
+      const started = await app.call(tool, { ...request, background: true });
+      const { runId } = started.details as { runId: string };
+      await app.finishBackground(runId);
+      assert.equal(app.deliveries.length, 0, "busy-parent results stay extension-owned, not host-queued");
+
+      const result = await app.call("workflow_status", { runId });
+      const again = await app.call("workflow_status", { runId });
+      assert.deepEqual(again, result, "explicit retrieval remains repeatable");
+      assert.equal(await app.boundary("turn_end"), undefined);
+      assert.equal(await app.boundary("agent_before_settle"), undefined);
+      assert.equal(app.deliveries.length, 0);
+    } finally { await app.shutdown(); }
+  });
+
+  for (const boundary of ["turn_end", "agent_before_settle"] as const) {
+    test(`${tool}: uncollected completion is delivered once at ${boundary}`, async () => {
+      const app = await harness();
+      app.setUi(true);
+      try {
+        const started = await app.call(tool, { ...request, background: true });
+        const { runId } = started.details as { runId: string };
+        await app.finishBackground(runId);
+        assert.equal(app.deliveries.length, 0);
+        const priorEntry = { type: "custom", customType: "another-extension", data: 1 };
+
+        const result = await app.boundary(boundary, [priorEntry]);
+        assert.equal(result?.continue, true, "request one continuation containing the new report");
+        assert.equal(result?.entries[0], priorEntry, "preserve other extensions' boundary entries");
+        assert.equal(app.deliveries.length, 1);
+        assert.equal((app.deliveries[0] as { details: { runId: string } }).details.runId, runId);
+
+        await app.call("workflow_status", { runId });
+        assert.equal(await app.boundary("turn_end"), undefined);
+        assert.equal(await app.boundary("agent_before_settle"), undefined);
+        assert.equal(app.deliveries.length, 1);
+      } finally { await app.shutdown(); }
+    });
+  }
+
+  test(`${tool}: headless idle completion still automatically starts a turn`, async () => {
+    const app = await harness();
+    app.setIdle(true);
+    try {
+      const started = await app.call(tool, { ...request, background: true });
+      const { runId } = started.details as { runId: string };
+      await app.finishBackground(runId);
+
+      assert.equal(app.deliveries.length, 1);
+      assert.equal(await app.boundary("agent_before_settle"), undefined);
+      await app.call("workflow_status", { runId });
+      assert.equal(app.deliveries.length, 1);
+    } finally { await app.shutdown(); }
+  });
+}
+
+test("progress polling leaves automatic delivery intact and consumption is per run", async () => {
+  const app = await harness();
+  app.setUi(true);
+  let finish!: () => void;
+  const ready = new Promise<void>((resolve) => { finish = resolve; });
+  try {
+    const started = await app.call("workflow", { script: "await args.ready; return 42", args: { ready }, background: true });
+    const { runId } = started.details as { runId: string };
+
+    const pending = await app.call("workflow_status", { runId });
+    assert.equal((pending.details as { status: string }).status, "running");
+    const other = await app.call("agent_run", { prompt: "Inspect", background: true });
+    const otherId = (other.details as { runId: string }).runId;
+    await app.call("workflow_status", { runId: otherId, wait: 2 });
+    finish();
+    await app.finishBackground(runId);
+    await app.finishBackground(otherId);
+    await app.boundary("turn_end");
+
     assert.equal(app.deliveries.length, 1);
+    assert.equal((app.deliveries[0] as { details: { runId: string } }).details.runId, runId);
+  } finally { finish(); await app.shutdown(); }
+});
+
+test("aborted boundaries do not restart the parent and shutdown discards pending delivery", async () => {
+  const app = await harness();
+  app.setUi(true);
+  try {
+    const started = await app.call("workflow", { script: "return 42", background: true });
+    await app.finishBackground((started.details as { runId: string }).runId);
+
+    assert.equal(await app.boundary("agent_before_settle", [], "aborted"), undefined);
+    assert.equal(app.deliveries.length, 0);
+    await app.shutdown();
+    assert.equal(await app.boundary("turn_end"), undefined);
+    assert.equal(app.deliveries.length, 0);
   } finally { await app.shutdown(); }
 });
 

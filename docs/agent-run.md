@@ -8,6 +8,7 @@
 
 - JSON results include `runId`, `status` (`running`, `done`, `error`, `cancelled`), `result`, `error`, token/cost `usage`, and `children`. Child failures produce `error`, never a successful bare null. Invalid requests are tool errors.
 - `background: true` returns a run ID immediately. `workflow_status({runId, wait: 120})` retrieves progress or the terminal result; interactive sessions also receive automatic delivery. Background work needs a session that stays alive.
+- A completed result is delivered at most once. While the parent is busy it stays extension-owned and collectable, so `workflow_status` can consume it and nothing is delivered afterwards; an unconsumed result is delivered at the next turn or settlement boundary. Retrieval itself stays repeatable, and only the unsolicited repeat is suppressed.
 - Foreground cancellation follows the tool signal; `/workflows stop <runId>` stops background work. Session shutdown stops both. Finished records survive reload in the session journal.
 - Both tools share the same run registry, child runner, semaphore (four children), cancellation tree, progress updates/widget, token budget, usage tally, result storage and worktree cleanup. `agent_run` supplies a fixed one-call script to this engine, not another orchestrator.
 - Budgets stop admission of new calls once exhausted; they do not interrupt a child already running. A foreground run shares the ten-minute workflow deadline.

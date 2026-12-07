@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - children load the parent's extensions and bind them, so a provider an extension registers while loading or on session_start reaches a child agent; a failed `session_start` is reported once per run with the extension and the reason instead of `[object Object]` per agent
+- a completed background run is delivered at most once: while a busy interactive session is mid-run the result stays extension-owned and collectable, `workflow_status` consumes it, and delivery only happens at the next turn or settlement boundary; a delivered report no longer asks for an acknowledgement of a result that changed nothing
 
 ## [0.18.0] - 2026-10-14
 

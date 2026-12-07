@@ -21,6 +21,7 @@ import {
   getAgentDir,
   SessionManager,
   type AgentSession,
+  type AgentBeforeSettleEvent,
   type ExtensionAPI,
   type ExtensionContext,
   type ToolDefinition,
@@ -142,6 +143,11 @@ export default function workflow(pi: ExtensionAPI) {
   let defs = new Map<string, AgentDef>();
   const runs = new Map<string, WorkflowRun>();
   const progress = new Map<string, NonNullable<Parameters<ToolDefinition["execute"]>[3]>>();
+  // Keep busy-parent completions here, not in the host's irrevocable follow-up
+  // queue: a status call in the same turn can still consume them.
+  const pendingDeliveries = new Set<string>();
+  const consumedResults = new Set<string>();
+  let sessionActive = false;
   let activeRun: WorkflowRun | null = null;
   let runCounter = 0;
   let lastUiCtx: UiContext | null = null;
@@ -881,6 +887,39 @@ export default function workflow(pi: ExtensionAPI) {
     }
   }
 
+  function completionMessage(run: WorkflowRun) {
+    return {
+      customType: DELIVERY_TYPE,
+      content: deliveryMessage(run.runId, run.kind === "agent" ? "agent_run" : "workflow",
+        run.kind === "agent" ? agentResult(run).content[0]!.text : formatResult(run)),
+      display: true,
+      details: { runId: run.runId, status: run.status, agents: run.agents.length },
+    };
+  }
+
+  function consumeResult(run: WorkflowRun): void {
+    consumedResults.add(run.runId);
+    pendingDeliveries.delete(run.runId);
+  }
+
+  function deliverPending(event: Pick<AgentBeforeSettleEvent, "entries" | "context" | "outcome">) {
+    if (!sessionActive || event.outcome !== "completed" || !event.context.canContinue) return;
+    const entries = [...event.entries];
+    for (const id of pendingDeliveries) {
+      const run = runs.get(id);
+      if (!run || consumedResults.has(id)) continue;
+      entries.push({ type: "custom_message", ...completionMessage(run) });
+      consumeResult(run);
+    }
+    if (entries.length === event.entries.length) return;
+    return { entries, continue: true };
+  }
+
+  // A turn boundary follows all tools (including nested/batched status calls).
+  // The settlement boundary also catches completions during retries or agent_end.
+  pi.on("turn_end", deliverPending);
+  pi.on("agent_before_settle", deliverPending);
+
   // ── Tools ────────────────────────────────────────────────────────────
 
   const workflowTool: ToolDefinition = {
@@ -1017,19 +1056,17 @@ export default function workflow(pi: ExtensionAPI) {
       if (run.background) {
         void execute(uiCtx, run, script, params.args, cursor, priorCheckpoints)
           .then(() => {
+            if (!sessionActive || runs.get(run.runId) !== run || consumedResults.has(run.runId)) return;
+            pendingDeliveries.add(run.runId);
             notify(uiCtx, `workflow ${run.runId}: ${run.status}`, run.status === "done" ? "info" : "warning");
-            // The result goes to the agent, not only to the screen — otherwise
-            // asking again was its only way to find out.
-            pi.sendMessage(
-              {
-                customType: DELIVERY_TYPE,
-                content: deliveryMessage(run.runId, run.kind === "agent" ? "agent_run" : "workflow",
-                  run.kind === "agent" ? agentResult(run).content[0]!.text : formatResult(run)),
-                display: true,
-                details: { runId: run.runId, status: run.status, agents: run.agents.length },
-              },
-              { deliverAs: "followUp", triggerTurn: true },
-            );
+            // Idle delivery starts a turn immediately. While busy, leave the
+            // report cancellable by workflow_status until the next boundary.
+            // Headless (`pi -p`) has no boundary worth waiting for — the old
+            // follow-up path is the one proven to reach it. A busy interactive
+            // session holds the report instead, cancelable by collection.
+            if (uiCtx.hasUI && !uiCtx.isIdle()) return;
+            pi.sendMessage(completionMessage(run), { deliverAs: "followUp", triggerTurn: true });
+            consumeResult(run);
           })
           .catch(() => {
             // The whole chain, not just sendMessage: a /reload or session
@@ -1159,6 +1196,7 @@ ${pending.text}${waitHint}` }],
           details: pending.details as never,
         };
       }
+      consumeResult(run);
       if (run.kind === "agent") return agentResult(run);
       return { content: [{ type: "text", text: formatResult(run) }], details: { runId: run.runId, status: run.status } };
     },
@@ -1177,6 +1215,9 @@ ${pending.text}${waitHint}` }],
       ),
     );
     runs.clear();
+    pendingDeliveries.clear();
+    consumedResults.clear();
+    sessionActive = true;
     activeRun = null;
     for (const entry of ctx.sessionManager.getBranch()) {
       const e = entry as { type?: string; customType?: string; data?: unknown };
@@ -1192,6 +1233,8 @@ ${pending.text}${waitHint}` }],
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    sessionActive = false;
+    pendingDeliveries.clear();
     // A run cannot outlive the session that owns it: the conversation it was
     // writing into is gone, and nobody will ever read the result.
     for (const run of runs.values()) {
