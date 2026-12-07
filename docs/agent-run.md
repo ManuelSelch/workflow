@@ -11,6 +11,7 @@
 - A completed result is delivered at most once. While the parent is busy it stays extension-owned and collectable, so `workflow_status` can consume it and nothing is delivered afterwards; an unconsumed result is delivered at the next turn or settlement boundary. Retrieval itself stays repeatable, and only the unsolicited repeat is suppressed.
 - Foreground cancellation follows the tool signal; `/workflows stop <runId>` stops background work. Session shutdown stops both. Finished records survive reload in the session journal.
 - Both tools share the same run registry, child runner, semaphore (four children), cancellation tree, progress updates/widget, token budget, usage tally, result storage and worktree cleanup. `agent_run` supplies a fixed one-call script to this engine, not another orchestrator.
+- A stop the suite caused keeps its cause. A child cut off at its `max_turns` cap is `aborted` with `hit the N-turn limit; partial answer kept` and returns its partial text; one stopped by a run cancel is `aborted` with `stopped with the run`; only an abort nobody here asked for is reported as a provider error. The provider's own abort message is never allowed to replace the recorded reason.
 - Budgets stop admission of new calls once exhausted; they do not interrupt a child already running. A foreground run shares the ten-minute workflow deadline.
 
 ## Tool permissions and isolation

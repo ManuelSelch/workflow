@@ -137,7 +137,7 @@ Gates run asynchronously: pi is not frozen while a two-minute test suite runs, a
 
 A rejected step makes `agent()` return `null`, and a script's own `.filter(Boolean)` then drops it — leaving the model a shorter array with no hint that anything was rejected or why, which is the one thing a gate exists to say. The ledger above travels with the run result, so the reasons arrive in bytes. A clean, attributable pass costs one word in the tally and no line; only verdicts that change what the reader should do spend one.
 
-The same goes for every other way a step can come back `null`. A child that threw, a provider error, an empty answer, a schema still unmet after its retry, a call cancelled before it started — each is listed under `Failures:` in the result with its reason, so a shorter array never arrives unexplained:
+The same goes for every other way a step can come back `null`. A child that threw, a provider error, an empty answer, a schema still unmet after its retry, a call cancelled before it started — each is listed under `Failures:` in the result with its reason, so a shorter array never arrives unexplained. A stop the suite itself caused keeps that reason: a child cut off at its `max_turns` cap is `aborted: hit the N-turn limit; partial answer kept` and its partial text still comes back, a child stopped by a run cancel is `aborted: stopped with the run`, and the provider's own abort message is never allowed to replace either — a 60-turn cap used to be reported as `provider error: This operation was aborted`, with the partial answer dropped.
 
 ```
 Failures: 1 error, 1 aborted

@@ -285,6 +285,52 @@ export default function(pi) {
   }
 });
 
+test("a child stopped by its turn cap reports the limit, not a provider abort", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "agent-run-limit-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  mkdirSync(join(agentDir, "extensions"));
+  mkdirSync(join(agentDir, "agents"));
+  writeFileSync(join(agentDir, "extensions", "looper.ts"), `
+export default function(pi) {
+  pi.registerProvider("agent-run-looper", {
+    api: "openai-completions", apiKey: "fixture", baseUrl: "https://unused.invalid",
+    streamSimple(model, context) {
+      const message = {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id,
+        content: [{type: "toolCall", id: "ls-1", name: "ls", arguments: {path: "."}}],
+        stopReason: "toolUse", timestamp: 0,
+        usage: {input: 5, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 6,
+          cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}}
+      };
+      return { result: async () => message,
+        async *[Symbol.asyncIterator]() { yield {type: "done", reason: message.stopReason, message}; } };
+    }
+  });
+}`);
+  writeFileSync(join(agentDir, "agents", "looper.md"), "---\ndescription: loops until its turn cap\ntools: read, grep, find, ls\nmax_turns: 3\n---\nKeep calling ls.\n");
+  const model = {
+    provider: "agent-run-looper", id: "fixture", name: "Fixture", api: "openai-completions",
+    baseUrl: "https://unused.invalid", reasoning: false, input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 10000, maxTokens: 1000,
+  } as ExtensionContext["model"];
+  const app = await harness(model);
+  try {
+    const result = await app.call("agent_run", { prompt: "loop", agent: "looper" });
+    const data = result.details as { status: string; error: string | null; children: Array<{ status: string; error?: string; turns: number }> };
+
+    assert.equal(data.children[0]?.status, "aborted", JSON.stringify(result));
+    assert.equal(data.children[0]?.error, "hit the 3-turn limit; partial answer kept");
+    assert.equal(data.error, "hit the 3-turn limit; partial answer kept");
+    assert.doesNotMatch(data.error ?? "", /provider error|This operation was aborted/);
+  } finally {
+    await app.shutdown();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
 test("invalid requests spend nothing, and foreground cancellation keeps its own verdict", async () => {
   const app = await harness();
   try {

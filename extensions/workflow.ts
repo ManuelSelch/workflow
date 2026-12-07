@@ -35,6 +35,7 @@ import { basename, join } from "node:path";
 import { childPermissions, childPermissionOptions } from "../src/child-permissions.ts";
 import { BUILTIN_AGENTS } from "../src/builtin.ts";
 import { admitChild } from "../src/admit.ts";
+import { classifyStop, recordedStop } from "../src/child-stop.ts";
 import { waitUntil } from "../src/wait.ts";
 import { withUiLock } from "../src/ui-lock.ts";
 import {
@@ -477,6 +478,9 @@ export default function workflow(pi: ExtensionAPI) {
 
     await acquire();
     let session: AgentSession | null = null;
+    // Set when this call aborts its own child (the turn cap). Without it the
+    // stop that abort produces is misread as a provider failure.
+    let limitStop: string | null = null;
     let unsubscribe: (() => void) | null = null;
     let releaseLive: (() => void) | null = null;
     // Declared outside the try so the finally can ALWAYS close the worktree,
@@ -600,7 +604,8 @@ export default function workflow(pi: ExtensionAPI) {
           if (usage) addChildSpend("workflow", { cost: usage.cost?.total, tokens: childTokens(usage) });
           renderWidget();
           if (call.turns >= def.maxTurns) {
-            call.error = `hit the ${def.maxTurns}-turn limit; partial answer kept`;
+            limitStop = `hit the ${def.maxTurns}-turn limit; partial answer kept`;
+            call.error = limitStop;
             void session?.abort().catch(() => {});
           }
         }
@@ -635,18 +640,23 @@ export default function workflow(pi: ExtensionAPI) {
 
       let { stopReason, errorMessage, text } = lastAnswer();
 
-      if (stopReason === "aborted") {
-        call.status = "aborted";
-        return text || null;
-      }
-      if (stopReason === "error" || !text) {
-        call.status = "error";
-        call.error =
-          stopReason === "error"
-            ? `provider error${errorMessage ? `: ${errorMessage.slice(0, 200)}` : ""}`
-            : "the child answered with no text";
-        run.logs.push(`${call.label}: ${call.error}`);
-        return null;
+      // The turn cap and a run-level cancel both come back as an abort — as
+      // `stopReason: "aborted"`, or as `provider error: This operation was
+      // aborted`, which used to replace the reason that says what actually
+      // happened (src/child-stop.ts).
+      const verdict = classifyStop({
+        stopReason,
+        errorMessage,
+        hasText: text !== "",
+        selfStop: limitStop,
+        markedAborted: call.status === "aborted",
+        recordedError: call.error ?? null,
+      });
+      if (verdict) {
+        call.status = verdict.status;
+        call.error = verdict.error;
+        if (verdict.status === "error") run.logs.push(`${call.label}: ${call.error}`);
+        return verdict.keepText ? text || null : null;
       }
 
       // v0.3 schema: the script asked for data, so hand it data. One retry
@@ -698,9 +708,16 @@ export default function workflow(pi: ExtensionAPI) {
     } catch (err) {
       // "No model available", a worktree that would not create, a session
       // that would not start: each used to become a bare null. The message is
-      // the only thing the model can act on.
-      call.status = "error";
-      call.error = err instanceof Error ? err.message : String(err);
+      // the only thing the model can act on — unless the stop was ours, and
+      // the rejection is just how it surfaced.
+      const message = err instanceof Error ? err.message : String(err);
+      const ours = recordedStop({
+        selfStop: limitStop,
+        markedAborted: call.status === "aborted",
+        recordedError: call.error ?? null,
+      });
+      call.status = ours ? "aborted" : "error";
+      call.error = ours ?? message;
       run.logs.push(`${call.label}: ${call.error.slice(0, 200)}`);
       return null;
     } finally {
