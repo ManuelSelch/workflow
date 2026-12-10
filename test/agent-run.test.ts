@@ -170,6 +170,47 @@ for (const tool of ["agent_run", "workflow"]) {
   });
 }
 
+for (const idle of [false, true]) {
+  test(`background workflow delivers readable Markdown without transport framing (idle=${idle})`, async () => {
+    const app = await harness();
+    app.setUi(true);
+    app.setIdle(idle);
+    try {
+      const report = "## Review\n\n- **P1:** Fix `child.send()`.\n- [Source](src/worker.ts:7)\n\n```ts\nconst path = '\\\\new';\n```";
+      const started = await app.call("workflow", { script: "return args.report", args: { report }, background: true });
+      const { runId } = started.details as { runId: string };
+      await app.finishBackground(runId);
+
+      await app.boundary("turn_end");
+
+      assert.equal(app.deliveries.length, 1);
+      const delivered = app.deliveries[0] as { content: string; details: { runId: string } };
+      assert.ok(delivered.content.includes(report), "Markdown and literal code escapes remain intact");
+      assert.doesNotMatch(delivered.content, /<\/?workflow_result\b/);
+      assert.equal(delivered.details.runId, runId);
+    } finally { await app.shutdown(); }
+  });
+
+  test(`background agent failure is readable without its JSON envelope (idle=${idle})`, async () => {
+    const app = await harness();
+    app.setUi(true);
+    app.setIdle(idle);
+    try {
+      const started = await app.call("agent_run", { prompt: "Inspect files", background: true });
+      const { runId } = started.details as { runId: string };
+      await app.finishBackground(runId);
+
+      await app.boundary("turn_end");
+
+      assert.equal(app.deliveries.length, 1);
+      const delivered = app.deliveries[0] as { content: string; details: { status: string } };
+      assert.match(delivered.content, /No model available/);
+      assert.doesNotMatch(delivered.content, /<\/?agent_run_result\b|"runId":|"children":|"usage":/);
+      assert.equal(delivered.details.status, "error");
+    } finally { await app.shutdown(); }
+  });
+}
+
 test("progress polling leaves automatic delivery intact and consumption is per run", async () => {
   const app = await harness();
   app.setUi(true);
@@ -222,6 +263,7 @@ test("independent agent_run calls can be batched and retain distinct stored outc
 });
 
 test("a real child returns its report and usage through the same engine", async () => {
+  const markdownReport = "## Review complete\n\n- **P1:** Fix IPC.\n- [Source](src/worker.ts:7)\n\n```ts\nconst path = '\\\\new';\n```";
   const agentDir = mkdtempSync(join(tmpdir(), "agent-run-provider-"));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -237,7 +279,9 @@ export default function(pi) {
       const message = {
         role: "assistant", api: model.api, provider: model.provider, model: model.id,
         content: call ? [{type: "toolCall", id: "write-1", name: "write", arguments: {path: "child-output.txt", content: "isolated"}}]
-          : [{type: "text", text: "Review complete"}], stopReason: call ? "toolUse" : "stop", timestamp: 0,
+          : [{type: "text", text: context.messages.some(m => m.role === "user" && JSON.stringify(m.content).includes("MARKDOWN"))
+              ? ${JSON.stringify(markdownReport)}
+              : "Review complete"}], stopReason: call ? "toolUse" : "stop", timestamp: 0,
         usage: {input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
           cost: {input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03}}
       };
@@ -259,6 +303,17 @@ export default function(pi) {
     assert.equal(data.status, "done", JSON.stringify(result));
     assert.equal(data.result, "Review complete");
     assert.deepEqual(data.usage, { tokens: 15, cost: 0.03 });
+
+    app.setUi(true);
+    const started = await app.call("agent_run", { prompt: "MARKDOWN review", agent: "reviewer", background: true });
+    await app.finishBackground((started.details as { runId: string }).runId);
+
+    await app.boundary("turn_end");
+
+    assert.equal(app.deliveries.length, 1);
+    const delivered = app.deliveries[0] as { content: string };
+    assert.ok(delivered.content.includes(markdownReport));
+    assert.doesNotMatch(delivered.content, /<\/?agent_run_result\b|"runId":|"children":|"usage":/);
 
     await app.call("agent_run", { prompt: "MUTATE", agent: "reviewer" });
     assert.equal(existsSync(join(app.cwd, "child-output.txt")), false);

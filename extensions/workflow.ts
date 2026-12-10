@@ -907,8 +907,7 @@ export default function workflow(pi: ExtensionAPI) {
   function completionMessage(run: WorkflowRun) {
     return {
       customType: DELIVERY_TYPE,
-      content: deliveryMessage(run.runId, run.kind === "agent" ? "agent_run" : "workflow",
-        run.kind === "agent" ? agentResult(run).content[0]!.text : formatResult(run)),
+      content: deliveryMessage(run.runId, run.kind === "agent" ? "agent_run" : "workflow", formatResult(run)),
       display: true,
       details: { runId: run.runId, status: run.status, agents: run.agents.length },
     };

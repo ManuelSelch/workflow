@@ -62,7 +62,8 @@ export function formatFailures(run: WorkflowRun): string | null {
 }
 
 export function formatResult(run: WorkflowRun): string {
-  const header = `[workflow ${run.runId}] ${run.status} — ${run.agents.length} agents, ${run.phases.length} phases`;
+  const kind = run.kind === "agent" ? "agent_run" : "workflow";
+  const header = `[${kind} ${run.runId}] ${run.status} — ${run.agents.length} agents, ${run.phases.length} phases`;
   if (run.status === "error") return [header, `Error: ${run.error ?? "unknown"}`, formatFailures(run)].filter(Boolean).join("\n");
   if (run.status === "running") {
     return `${header}\nStill running — its result is delivered when it finishes; workflow_status runId="${run.runId}" shows progress.`;

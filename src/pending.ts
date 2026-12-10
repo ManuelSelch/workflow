@@ -97,8 +97,8 @@ export function pendingResult(input: PendingInput): PendingResult {
 /**
  * A child's report is model output that may quote anything the child read —
  * a file, a tool result, a web page — so it gets the treatment memory and btw
- * already give their blocks: the wrapper tag cannot be closed early from the
- * inside, and the control tags pi (and the model) read as harness framing
+ * already give their blocks: report tags quoted inside it are neutralized,
+ * and the control tags pi (and the model) read as harness framing
  * cannot be forged into the parent's highest-trust path. Escaping is narrow —
  * exactly those tags — so prose and fenced code come through untouched.
  */
@@ -118,9 +118,9 @@ export const UNTRUSTED_REPORT_NOTE =
 export function deliveryMessage(id: string, label: string, body: string): string {
   const trimmed = body.trim();
   return [
-    `<${label}_result id="${id}">`,
+    `## Background ${label === "agent_run" ? "agent" : label} result: ${id}`,
+    "",
     neutralizeReport(trimmed, label),
-    `</${label}_result>`,
     "",
     `This is ${id}, which you started in the background; it has just finished and this is its report.` +
       // The formatters already frame their own text; do not say it twice.
