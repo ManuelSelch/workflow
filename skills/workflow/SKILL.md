@@ -36,6 +36,7 @@ tool runs a JavaScript orchestration script over child agents.
 - `parallel(thunks)` is a barrier; failed thunks resolve null —
   `.filter(Boolean)` before use. `pipeline(items, ...stages)` has no
   barrier between stages; a throwing stage drops that item to null.
+- Give each inline `workflow` call a short, descriptive `title` (for example, `Review checkout changes`) so notices identify the task. Saved workflows default to their saved name.
 - `phase(title)` groups progress; `log(msg)` narrates; `args` carries the
   input value; the script's `return` value is the tool result.
 - Determinism is enforced: `Date.now()`, `Math.random()`, argless

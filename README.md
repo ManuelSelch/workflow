@@ -41,6 +41,7 @@ return { findings: verified.filter(Boolean) };
 |---|---|---|
 | `script` | string | The orchestration script. Provide this **or** `name` |
 | `name` | string | Run a saved script from `.pi/workflows/<name>.js` |
+| `title` | string | Short task title for progress and completion. Defaults to `name` for saved scripts. |
 | `args` | any, optional | Exposed to the script as the global `args` |
 | `budget` | string or number, optional | Total-token ceiling for the run: `"500k"`, `"1.5m"`, a number, or `"off"`. Defaults to `/workflows budget` |
 | `background` | boolean, optional | Return a `runId` immediately |
@@ -77,6 +78,8 @@ A budget is a hard ceiling on the run's work tokens (input + output + cache writ
 Four helpers encode the patterns the README used to leave to copy-paste. `loopUntilDry` is the discovery loop done right: items are deduplicated across rounds by `key` (default `JSON.stringify`), already-seen items never count as progress, and the loop ends after two dry rounds rather than only when the budget runs out — budget and agent-cap errors still propagate, nothing is swallowed. `verify` is the adversarial vote: each reviewer (an ordinary `agent()` call, so it counts against the cap and budget and replays on resume) is told to refute the claim and to default to refuted when unsure; `lens` gives each a different angle (`["correctness", "security", "reproduces"]`) instead of three identical skeptics. `refine` is generate → validate → retry: the validator returns `true`, or a string / `{ ok: false, feedback }` that the generator receives on the next attempt. `checkpoint` asks the person at the terminal mid-script — confirm, select or free text — and journals the reply by position, so a resume that reaches the same question replays the answer instead of asking again; a background or headless run cannot ask, so it takes the declared `default` or fails saying so, never a silent yes.
 
 `agent()` options: `agent`, `label`, `phase`, `gate`, `isolation`, `schema`. The script's return value becomes the tool result.
+
+Give inline workflows a short `title`, such as `Check documentation links`, so completion notices show `Check documentation links finished (w3)`. Use `w3`, not the title, to look up, stop, or resume the run.
 
 `pipeline` is the one worth understanding: item A can be in stage three while item B is still in stage one. Reach for `parallel` only when a stage genuinely needs every previous result at once — deduplicating across the whole set, say — because a barrier makes every fast item wait for the slowest.
 

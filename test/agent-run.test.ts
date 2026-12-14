@@ -14,9 +14,11 @@ async function harness(model: ExtensionContext["model"] = undefined) {
   const entries: unknown[] = [];
   const deliveries: unknown[] = [];
   const updates: unknown[] = [];
+  const notices: string[] = [];
   let idle = false;
+  let trusted = false;
   const ui = {
-    notify: () => {},
+    notify: (message: string) => notices.push(message),
     setWidget: () => {},
     confirm: async () => false,
     select: async () => undefined,
@@ -24,7 +26,7 @@ async function harness(model: ExtensionContext["model"] = undefined) {
   const ctx = {
     cwd, hasUI: false, model: model ?? null, ui,
     sessionManager: { getBranch: () => entries },
-    isProjectTrusted: () => false,
+    isProjectTrusted: () => trusted,
     isIdle: () => idle,
   } as unknown as ExtensionContext;
   workflow({
@@ -37,7 +39,8 @@ async function harness(model: ExtensionContext["model"] = undefined) {
   } as unknown as ExtensionAPI);
   await handlers.get("session_start")!({}, ctx);
   return {
-    cwd, entries, deliveries, updates,
+    cwd, entries, deliveries, updates, notices,
+    trustProject: () => { trusted = true; },
     setIdle: (value: boolean) => { idle = value; },
     setUi: (value: boolean) => { (ctx as { hasUI: boolean }).hasUI = value; },
     finishBackground: async (runId: string) => {
@@ -106,6 +109,47 @@ test("background agent_run returns an ID whose terminal result can be collected"
     await app.boundary("turn_end");
     assert.equal(app.deliveries.length, 0, "collecting the terminal result consumes automatic delivery");
   } finally { await app.shutdown(); }
+});
+
+test("inline workflow titles identify background notices, deliveries, and reloaded results", async () => {
+  const app = await harness();
+  app.setUi(true);
+  try {
+    const started = await app.call("workflow", { script: "return 42", title: " Review the API ", background: true });
+    const { runId } = started.details as { runId: string };
+    await app.finishBackground(runId);
+    await app.boundary("turn_end");
+
+    assert.match(runId, /^w\d+$/);
+    assert.ok(app.notices.includes(`Review the API finished (${runId})`));
+    assert.match((app.deliveries[0] as { content: string }).content, /^## Background workflow result: Review the API \(w\d+\)/);
+
+    await app.reload();
+    const result = await app.call("workflow_status", { runId });
+    assert.match((result.content[0] as { text: string }).text, /^\[Review the API \(w\d+\)\] done/);
+  } finally { await app.shutdown(); }
+});
+
+test("saved workflow names identify completion notices without an explicit title", async () => {
+  const app = await harness();
+  app.trustProject();
+  app.setUi(true);
+  const dir = join(app.cwd, ".pi", "workflows");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "check-links.js"), "throw new Error('Links failed')");
+  const previous = process.env.PIFY_TRUST_PROJECT;
+  process.env.PIFY_TRUST_PROJECT = "1";
+  try {
+    const started = await app.call("workflow", { name: "check-links", background: true });
+    const { runId } = started.details as { runId: string };
+    await app.finishBackground(runId);
+
+    assert.ok(app.notices.includes(`check-links failed (${runId})`));
+  } finally {
+    if (previous === undefined) delete process.env.PIFY_TRUST_PROJECT;
+    else process.env.PIFY_TRUST_PROJECT = previous;
+    await app.shutdown();
+  }
 });
 
 for (const tool of ["agent_run", "workflow"]) {

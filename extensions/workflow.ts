@@ -54,7 +54,7 @@ import {
   type Isolation, isolationPromptNote, repoToplevel } from "../src/isolate.ts";
 import { parseAgentFile } from "../src/frontmatter.ts";
 import { bindChildExtensions, childLoaderOptions, extensionErrorText } from "../src/child-resources.ts";
-import { buildWidgetLines, formatResult, formatStatus } from "../src/report.ts";
+import { buildWidgetLines, formatResult, formatStatus, runLabel } from "../src/report.ts";
 import {
   runScript,
   ScriptTimeoutError,
@@ -907,7 +907,7 @@ export default function workflow(pi: ExtensionAPI) {
   function completionMessage(run: WorkflowRun) {
     return {
       customType: DELIVERY_TYPE,
-      content: deliveryMessage(run.runId, run.kind === "agent" ? "agent_run" : "workflow", formatResult(run)),
+      content: deliveryMessage(run.runId, run.kind === "agent" ? "agent_run" : "workflow", formatResult(run), runLabel(run, run.runId)),
       display: true,
       details: { runId: run.runId, status: run.status, agents: run.agents.length },
     };
@@ -949,7 +949,8 @@ export default function workflow(pi: ExtensionAPI) {
       "parallel(thunks) (barrier, failures resolve null); pipeline(items, ...stages) (no barrier " +
       "between stages); phase(title); log(msg); args. The script's return value is the tool result. " +
       "Date.now()/Math.random()/eval throw (determinism). Provide script XOR name " +
-      "(name loads .pi/workflows/<name>.js). background=true returns a runId for workflow_status. " +
+      "(name loads .pi/workflows/<name>.js). Give inline scripts a short, descriptive title for progress and completion notices. " +
+      "background=true returns a runId for workflow_status. " +
       "agent() extras: gate=shell command run after the child (non-zero exit fails the call), or " +
       "gate={command, expect, failure, timeoutMs} so a command that exits 0 without printing the " +
       "expected evidence fails as result_missing instead of passing. A gate that could not run at " +
@@ -973,6 +974,7 @@ export default function workflow(pi: ExtensionAPI) {
     parameters: Type.Object({
       script: Type.Optional(Type.String({ description: "JavaScript orchestration script body" })),
       name: Type.Optional(Type.String({ description: "Saved workflow name in .pi/workflows/" })),
+      title: Type.Optional(Type.String({ description: "Short task title for progress and completion; defaults to the saved workflow name when provided" })),
       args: Type.Optional(Type.Unknown({ description: "Value exposed to the script as `args`" })),
       budget: Type.Optional(
         Type.Union([Type.String(), Type.Number()], {
@@ -989,6 +991,7 @@ export default function workflow(pi: ExtensionAPI) {
       params: {
         script?: string;
         name?: string;
+        title?: string;
         args?: unknown;
         budget?: string | number;
         background?: boolean;
@@ -1032,9 +1035,11 @@ export default function workflow(pi: ExtensionAPI) {
         priorCheckpoints = prior.checkpoints ?? [];
       }
 
+      const title = params.title?.replace(/\s+/gu, " ").replace(/\p{Cc}/gu, "").trim() || params.name?.trim().toLowerCase();
       runCounter++;
       const run: WorkflowRun = {
         runId: `w${runCounter}`,
+        ...(title ? { title } : {}),
         ...(params.single ? { kind: "agent" as const } : {}),
         ...(resumeId ? { resumedFrom: resumeId } : {}),
         ...(budget !== null ? { budget } : {}),
@@ -1074,7 +1079,9 @@ export default function workflow(pi: ExtensionAPI) {
           .then(() => {
             if (!sessionActive || runs.get(run.runId) !== run || consumedResults.has(run.runId)) return;
             pendingDeliveries.add(run.runId);
-            notify(uiCtx, `workflow ${run.runId}: ${run.status}`, run.status === "done" ? "info" : "warning");
+            const outcome = run.status === "done" ? "finished" : run.status === "error" ? "failed" : run.status;
+            const notice = run.title ? `${run.title} ${outcome} (${run.runId})` : `workflow ${run.runId}: ${run.status}`;
+            notify(uiCtx, notice, run.status === "done" ? "info" : "warning");
             // Idle delivery starts a turn immediately. While busy, leave the
             // report cancellable by workflow_status until the next boundary.
             // Headless (`pi -p`) has no boundary worth waiting for — the old
@@ -1096,7 +1103,7 @@ export default function workflow(pi: ExtensionAPI) {
             {
               type: "text",
               text:
-                `Workflow ${run.runId} started in the background. Its result is delivered to you when it finishes — ` +
+                `${runLabel(run, `Workflow ${run.runId}`)} started in the background. Its result is delivered to you when it finishes — ` +
                 `do not poll. workflow_status runId="${run.runId}" shows progress if you need it early. ` +
                 `Esc does not reach a background run; the user stops it with /workflows stop ${run.runId}.`,
             },

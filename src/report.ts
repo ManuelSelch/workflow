@@ -61,9 +61,13 @@ export function formatFailures(run: WorkflowRun): string | null {
   return lines.join("\n");
 }
 
+export function runLabel(run: WorkflowRun, fallback: string): string {
+  return run.title ? `${run.title} (${run.runId})` : fallback;
+}
+
 export function formatResult(run: WorkflowRun): string {
   const kind = run.kind === "agent" ? "agent_run" : "workflow";
-  const header = `[${kind} ${run.runId}] ${run.status} — ${run.agents.length} agents, ${run.phases.length} phases`;
+  const header = `[${runLabel(run, `${kind} ${run.runId}`)}] ${run.status} — ${run.agents.length} agents, ${run.phases.length} phases`;
   if (run.status === "error") return [header, `Error: ${run.error ?? "unknown"}`, formatFailures(run)].filter(Boolean).join("\n");
   if (run.status === "running") {
     return `${header}\nStill running — its result is delivered when it finishes; workflow_status runId="${run.runId}" shows progress.`;
@@ -81,7 +85,7 @@ export function formatStatus(run: WorkflowRun): string {
     .map((a) => `${a.id}:${a.label}=${a.status}${a.turns ? `(${a.turns}t)` : ""}`)
     .join(" · ");
   const phase = run.phases.length > 0 ? ` · phase: ${run.phases[run.phases.length - 1]}` : "";
-  return `[workflow ${run.runId}] ${run.status}${phase}${agents ? ` — ${agents}` : ""}`;
+  return `[${runLabel(run, `workflow ${run.runId}`)}] ${run.status}${phase}${agents ? ` — ${agents}` : ""}`;
 }
 
 const WIDTH = 54;
@@ -92,8 +96,10 @@ export function buildWidgetLines(run: WorkflowRun | null, theme: ThemeLike, now:
 
   const dim = (s: string) => theme.fg("dim", s);
   const lines: string[] = [];
-  const title = ` ⚙ workflow ${run.runId} `;
   const hint = " /workflows ";
+  const title = run.title
+    ? ` ⚙ ${clampWidth(run.title, WIDTH - hint.length - run.runId.length - 8)} (${run.runId}) `
+    : ` ⚙ workflow ${run.runId} `;
   const pad = Math.max(1, WIDTH - title.length - hint.length);
   lines.push(dim(`╭${title}${"─".repeat(pad)}${hint}╮`));
 

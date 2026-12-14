@@ -123,6 +123,8 @@ export type RunStatus = "running" | "done" | "error" | "cancelled";
 
 export interface WorkflowRun {
   runId: string;
+  /** Human-readable title; the run ID remains the lookup key. */
+  title?: string;
   kind?: "agent";
   /** Run this one resumed from, when it did (v0.4). */
   resumedFrom?: string;
